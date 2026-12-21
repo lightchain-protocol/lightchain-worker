@@ -43,6 +43,7 @@ var allEnvKeys = []string{
 	"SORTITION_POLL_INTERVAL", "SORTITION_CONFIRMATIONS",
 	"SORTITION_SESSION_RETRY_LIMIT",
 	"SORTITION_ADOPT_TIMEOUT_BLOCKS", "SORTITION_DECLINE_WHEN_FULL", "WORKER_PRICES",
+	"ABANDON_FAILED_JOBS",
 }
 
 // clearEnv ensures all config-related env vars are unset before each test.
@@ -1213,4 +1214,15 @@ func TestLoad_ClaimLifecycleDefaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(0), cfg.SortitionAdoptTimeoutBlocks)
 	assert.False(t, cfg.SortitionDeclineWhenFull)
+}
+
+// JobRegistry.abandonJob is live, so a job the worker fails is handed back on
+// chain by default rather than left Acknowledged until the keeper settles it.
+// An operator on a registry without it can still turn it off.
+func TestConfig_AbandonFailedJobs_OnByDefault(t *testing.T) {
+	cfg := loadValidConfig(t, map[string]string{})
+	require.True(t, cfg.AbandonFailedJobs)
+
+	cfg = loadValidConfig(t, map[string]string{"ABANDON_FAILED_JOBS": "false"})
+	require.False(t, cfg.AbandonFailedJobs)
 }

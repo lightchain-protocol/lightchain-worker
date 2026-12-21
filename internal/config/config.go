@@ -328,8 +328,9 @@ type Config struct {
 	SortitionEnabled       bool
 	// AbandonFailedJobs makes the worker call JobRegistry.abandonJob for a job
 	// it failed, refunding the consumer and freeing its in-flight slot at once
-	// instead of after deadline + resolutionTimeout. Needs the abandonJob
-	// contract upgrade; off by default until it is live (ABANDON_FAILED_JOBS).
+	// instead of after deadline + resolutionTimeout. On by default now that the
+	// abandonJob upgrade is live; ABANDON_FAILED_JOBS=false turns it off on a
+	// registry without it.
 	AbandonFailedJobs bool
 	SessionManagerAddress  common.Address
 	SortitionStateDir      string
@@ -493,7 +494,7 @@ func Load() (*Config, error) {
 	}
 	cfg.OllamaTimeout = parseDuration("OLLAMA_TIMEOUT", "120s", &errs)
 	cfg.SearchEnabled = parseBool("SEARCH_ENABLED", false, &errs)
-	cfg.AbandonFailedJobs = parseBool("ABANDON_FAILED_JOBS", false, &errs)
+	cfg.AbandonFailedJobs = parseBool("ABANDON_FAILED_JOBS", true, &errs)
 	cfg.PublicOutputEnabled = parseBool("PUBLIC_OUTPUT", true, &errs)
 	cfg.ExactProfile = parseBool("EXACT_PROFILE", false, &errs)
 	if cfg.ExactProfile && !cfg.PublicOutputEnabled {

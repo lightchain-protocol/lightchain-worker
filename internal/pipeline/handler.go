@@ -778,9 +778,10 @@ type jobAbandoner interface {
 // hold the handler after the job already failed.
 const abandonTxTimeout = 90 * time.Second
 
-// SetAbandonFailedJobs turns on the on-chain abandon of failed jobs. Off by
-// default: JobRegistry.abandonJob only exists from the abandonJob upgrade on,
-// and before it every call would just revert.
+// SetAbandonFailedJobs turns on the on-chain abandon of failed jobs. Off on a
+// bare handler; the service sets it from ABANDON_FAILED_JOBS, on by default
+// now that JobRegistry.abandonJob is live (before that upgrade every call
+// would just revert).
 func (h *JobHandler) SetAbandonFailedJobs(on bool) { h.abandonFailedJobs = on }
 
 // abandonOnChain settles a failed job on chain so it stops counting toward this
@@ -2150,7 +2151,9 @@ func responseMismatchDigest(
 // job with. The jobs a dispatcher's payload names are used only when no
 // lookup is wired: they come from its own index, which the disputer cannot
 // see. A failure fails the job rather than serving it on a history the
-// disputer would not reproduce.
+// disputer would not reproduce. An earlier job's blob that cannot be read
+// (sessionhistory.ErrUnreadable) reads the same on every attempt, so that
+// failure is not retried.
 func (h *JobHandler) conversationHistory(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -2170,6 +2173,16 @@ func (h *JobHandler) conversationHistory(
 	}
 	history, err := h.buildConversationHistory(ctx, ids, sessionKey, p.BlockNumber)
 	if err != nil {
+		logger.Error(
+			"conversation history cannot be built; failing the job",
+			"stage", "build_history",
+			"priorJobs", len(ids),
+			"durationMs", time.Since(start).Milliseconds(),
+			"error", err,
+		)
+		if errors.Is(err, sessionhistory.ErrUnreadable) {
+			return nil, noRetry(err)
+		}
 		return nil, err
 	}
 	logger.Info(
