@@ -40,8 +40,9 @@ On a GPU host, uncomment the `deploy.resources` block of the `ollama` service.
 
 | | Pin |
 |---|---|
-| Engine | Ollama `0.40.25`, image `ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d` |
+| Engine | Ollama `0.32.15`, image `ollama/ollama@sha256:57d60e686821ea81a7748a3ec8141308c8b8f95b27105713954abf7a6529e700` |
 | `llama3-8b` | `llama3:8b`, digest `sha256:365c0bd3c000a25d28ddbf732fe1c6add414de7275464c4e4d1c3b5fcb5d8ad1` |
+| `gemma4:e2b` | `gemma4:e2b`, digest `sha256:b37049369adfe3d2b653af0ab301a062ca5cbe96ace6aa0d3f2559ee9b563fc2` |
 
 A model's digest is the sha256 of its registry manifest, and the manifest names every layer,
 the weights among them, by its own sha256. So one digest fixes the weights, the prompt template
@@ -53,17 +54,16 @@ At start the worker reads `GET /api/version` and `GET /api/tags` and compares:
 - `OLLAMA_PIN_ENFORCE=true` (the official image): a different engine version, different
   weights, a pinned model that is missing, or an engine that cannot be read stops the worker
   with a message naming each difference, for example
-  `engine: pinned 0.40.25, running 0.40.24`.
+  `engine: pinned 0.32.15, running 0.40.24`.
 - `OLLAMA_PIN_ENFORCE` unset: the worker starts, logs the difference, and reports it.
 - Nothing pinned: nothing is checked. This is an existing install, unchanged.
 
 To pin another model, pull it, read its digest from the engine's `GET /api/tags`, and
 add `name=sha256:…` to `OLLAMA_PIN_MODELS` and `registry-name=name` to `OLLAMA_PULL_MODELS`.
 
-The engine version here is the build these pins were produced and checked on. Before this
-image is named the reference for exact-match checking, compare it with what the testnet workers
-of the exact-match runs report in their heartbeat once they run this build, and move the pin if
-they agree on another version.
+The engine version is the one the testnet workers ran on 2027-01-01 (two `gemma4:e2b` workers,
+read from their engines). Every pinned model must be present, so a worker pins the models it
+serves: `pins.env` ships the `llama3-8b` line and carries the `gemma4:e2b` line as a comment.
 
 ## What the heartbeat says
 
@@ -72,7 +72,7 @@ Both heartbeats, through Redis and through the worker gateway, gain three fields
 ```json
 "runtime": {
   "engine": "ollama",
-  "engineVersion": "0.40.25",
+  "engineVersion": "0.32.15",
   "models": { "llama3-8b": "365c0bd3c000a25d28ddbf732fe1c6add414de7275464c4e4d1c3b5fcb5d8ad1" },
   "pinned": "match"
 },
