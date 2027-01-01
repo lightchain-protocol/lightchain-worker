@@ -32,6 +32,7 @@ import (
 	"github.com/lightchain/worker/internal/config"
 	gw "github.com/lightchain/worker/internal/gateway"
 	"github.com/lightchain/worker/internal/heartbeat"
+	"github.com/lightchain/worker/internal/hwinfo"
 	"github.com/lightchain/worker/internal/keystore"
 	"github.com/lightchain/worker/internal/metrics"
 	"github.com/lightchain/worker/internal/ollama"
@@ -106,6 +107,8 @@ type Service struct {
 	// The Redis monitor carries its own copy.
 	advertisedModels []string
 	advertisedCaps   []string
+	// gpuProber reads the GPU report both heartbeats carry.
+	gpuProber *hwinfo.Prober
 
 	// Release subsystem. Store is always non-nil (the Tracker writes to it
 	// from the pipeline regardless of cfg.ReleaseEnabled). Scheduler and
@@ -686,6 +689,7 @@ func New(cfg *config.Config) (*Service, error) {
 			gwHandler:         gwHandler,
 			advertisedModels:  modelHexStrings,
 			advertisedCaps:    capabilities,
+			gpuProber:         hwinfo.NewProber(cfg.OllamaURL, time.Minute),
 			releaseStore:      releaseStore,
 			releaseTracker:    releaseTracker,
 			releaseScheduler:  releaseScheduler,
@@ -723,9 +727,11 @@ func New(cfg *config.Config) (*Service, error) {
 	// Heartbeat: internal profiles advertise via Redis; the external profile
 	// heartbeats through the gateway HTTP API in runSortitionMode instead.
 	addrHex := checksumHexNoPrefix(workerAddr)
+	gpuProber := hwinfo.NewProber(cfg.OllamaURL, time.Minute)
 	var monitor *heartbeat.Monitor
 	if redisClient != nil {
 		monitor = heartbeat.NewMonitor(redisClient, monitorCfg, addrHex, modelHexStrings, capabilities, jobCounter, cfg.MaxConcurrentJobs, logger, metricsCollector)
+		monitor.SetGPUProber(gpuProber)
 
 		// Gate startup on a real heartbeat write
 		startCtx, startCancel := context.WithTimeout(context.Background(), startupHeartbeatTimeout)
@@ -798,6 +804,9 @@ func New(cfg *config.Config) (*Service, error) {
 		capCtx, capCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		registration.NewManager(chainClient, workerAddr, nil, logger).EnsureCapabilities(capCtx, desiredCaps)
 		capCancel()
+		if len(cfg.WorkerPrices) > 0 {
+			registration.EnsurePrices(context.Background(), chainClient, workerAddr, cfg.WorkerPrices, logger)
+		}
 		// Fresh budget for the read-back: when EnsureCapabilities actually
 		// broadcast (first boot with a new predicate), WaitMined may have eaten
 		// most of capCtx — reusing it would fail the read and pin ownCaps to 0
@@ -825,6 +834,8 @@ func New(cfg *config.Config) (*Service, error) {
 			LookbackBlocks:  cfg.SortitionSessionLookbackBlocks,
 
 			MaxRequestAgeBlocks: cfg.SortitionMaxRequestAgeBlocks,
+			AdoptTimeoutBlocks:  cfg.SortitionAdoptTimeoutBlocks,
+			DeclineWhenFull:     cfg.SortitionDeclineWhenFull,
 		})
 		jobWatcher = sortition.NewJobWatcher(sortition.JobWatcherOpts{
 			Client:            chainClient,
@@ -846,6 +857,11 @@ func New(cfg *config.Config) (*Service, error) {
 			"sessionManagerAddress", cfg.SessionManagerAddress.Hex(),
 			"stateDir", cfg.SortitionStateDir,
 		)
+	} else if len(cfg.WorkerPrices) > 0 {
+		// Prices are a SessionManager (sortition) term; a dispatcher-assigned
+		// session is charged the governance fee whatever the worker asks.
+		logger.Warn("WORKER_PRICES is set but sortition is off: prices are not declared, and jobs earn the on-chain fee",
+			"hint", "set SORTITION_ENABLED=true to claim sessions at your own price")
 	}
 
 	return &Service{
@@ -872,6 +888,7 @@ func New(cfg *config.Config) (*Service, error) {
 		streamPub:         extStreamPub,
 		advertisedModels:  modelHexStrings,
 		advertisedCaps:    capabilities,
+		gpuProber:         gpuProber,
 	}, nil
 }
 
@@ -1061,7 +1078,7 @@ func (s *Service) gatewayHeartbeatLoop(ctx context.Context) {
 	startedAt := time.Now()
 	probe := &http.Client{Timeout: 2 * time.Second}
 	for {
-		payload := s.gatewayHeartbeatPayload(heartbeat.CheckOllama(ctx, probe, s.cfg.OllamaURL), time.Since(startedAt))
+		payload := s.gatewayHeartbeatPayload(ctx, heartbeat.CheckOllama(ctx, probe, s.cfg.OllamaURL), time.Since(startedAt))
 		if err := s.gwClient.SendHeartbeat(ctx, payload); err != nil {
 			s.logger.Warn("gateway heartbeat failed", "error", err)
 		}
@@ -1079,8 +1096,8 @@ func (s *Service) gatewayHeartbeatLoop(ctx context.Context) {
 // uptime are measured by the caller: the consumer API stops offering a worker
 // whose runtime reports "unreachable", so a constant here would keep a worker
 // with a dead Ollama in rotation.
-func (s *Service) gatewayHeartbeatPayload(ollamaStatus string, uptime time.Duration) gw.HeartbeatPayload {
-	return gw.HeartbeatPayload{
+func (s *Service) gatewayHeartbeatPayload(ctx context.Context, ollamaStatus string, uptime time.Duration) gw.HeartbeatPayload {
+	p := gw.HeartbeatPayload{
 		ActiveJobs:      int(s.jobCounter.Load()),
 		MaxJobs:         s.cfg.MaxConcurrentJobs,
 		Models:          s.advertisedModels,
@@ -1088,7 +1105,15 @@ func (s *Service) gatewayHeartbeatPayload(ollamaStatus string, uptime time.Durat
 		ProtocolVersion: pkgtypes.WorkerProtocolVersion,
 		OllamaStatus:    ollamaStatus,
 		Uptime:          int64(uptime.Seconds()),
+		WorkerVersion:   hwinfo.WorkerVersion(),
 	}
+	if s.gpuProber != nil {
+		gpu := s.gpuProber.Report(ctx)
+		p.GPU = &gpu
+		p.GPUUtil = gpu.Utilization()
+		p.GPUMemTotalMb, p.GPUMemUsedMb = gpu.MemoryMiB()
+	}
+	return p
 }
 
 // runGatewayMode runs the worker in gateway mode: connects to the worker-gateway
@@ -1473,6 +1498,8 @@ func checksumHexNoPrefix(addr common.Address) string {
 // down and returns the process exit code. The sidecar binary and the CLI's
 // `run` command both use it, so a host can serve with the CLI binary alone.
 func Main() int {
+	slog.Info("lightchain worker starting", "build", hwinfo.Build())
+
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("config load failed", "error", err)
