@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	pkgtypes "github.com/lightchain/pkg/types"
+
+	"github.com/lightchain/worker/internal/healthstate"
+	"github.com/lightchain/worker/internal/runtimepin"
 )
 
 const (
@@ -306,4 +310,56 @@ func TestMonitor_emit_DynamicJobCounts(t *testing.T) {
 
 	assert.Equal(t, "3", vals[pkgtypes.HBFieldActiveJobs])
 	assert.Equal(t, "5", vals[pkgtypes.HBFieldMaxJobs])
+}
+
+func TestMonitor_emit_carriesRuntimeAndServicePeriod(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	digest := strings.Repeat("c3", 32)
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/version":
+			_, _ = w.Write([]byte(`{"version":"0.40.25"}`))
+		default: // /api/tags, also the readiness probe
+			_, _ = w.Write([]byte(`{"models":[{"name":"llama3:8b","digest":"` + digest + `"}]}`))
+		}
+	}))
+	defer engine.Close()
+
+	m, redisClient := newTestMonitor(t, mr, engine.URL)
+	pins, err := runtimepin.ParsePins("0.40.25", "llama3:8b="+digest)
+	require.NoError(t, err)
+	m.SetRuntime(runtimepin.NewProber(engine.URL, pins, []string{"llama3:8b"}, time.Minute))
+	dir := t.TempDir()
+	started := time.Now().Add(-time.Hour)
+	first, err := healthstate.Open(dir, 10*time.Minute, started)
+	require.NoError(t, err)
+	require.NoError(t, first.Touch(time.Now().Add(-time.Minute)))
+	health, err := healthstate.Open(dir, 10*time.Minute, time.Now()) // the process restarted a minute later
+	require.NoError(t, err)
+	m.SetHealth(health)
+
+	require.NoError(t, m.emit(t.Context()))
+
+	vals, err := redisClient.HGetAll(t.Context(), pkgtypes.HeartbeatRedisKey(testWorkerAddr)).Result()
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"engine":"ollama","engineVersion":"0.40.25","models":{"llama3:8b":"`+digest+`"},"pinned":"match"}`, vals[hbFieldRuntime])
+	assert.Equal(t, strconv.FormatInt(started.Unix(), 10), vals[hbFieldServiceSince], "the period began before this process did")
+	assert.Equal(t, "1", vals[hbFieldRestarts])
+	assert.Equal(t, "0", vals[pkgtypes.HBFieldUptime], "uptimeSeconds stays the age of the process")
+}
+
+func TestMonitor_emit_withoutRuntimeOrHealth_writesNoSuchField(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer srv.Close()
+	m, redisClient := newTestMonitor(t, mr, srv.URL)
+	require.NoError(t, m.emit(t.Context()))
+	vals, err := redisClient.HGetAll(t.Context(), pkgtypes.HeartbeatRedisKey(testWorkerAddr)).Result()
+	require.NoError(t, err)
+	for _, f := range []string{hbFieldRuntime, hbFieldServiceSince, hbFieldRestarts} {
+		_, present := vals[f]
+		assert.False(t, present, f)
+	}
 }

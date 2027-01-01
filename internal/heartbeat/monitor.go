@@ -17,8 +17,10 @@ import (
 
 	pkgtypes "github.com/lightchain/pkg/types"
 
+	"github.com/lightchain/worker/internal/healthstate"
 	"github.com/lightchain/worker/internal/hwinfo"
 	"github.com/lightchain/worker/internal/metrics"
+	"github.com/lightchain/worker/internal/runtimepin"
 )
 
 const (
@@ -61,6 +63,9 @@ type Monitor struct {
 	maxJobs      int
 	// gpu is optional — when nil the heartbeat reports gpuUtil 0 and a "none" GPU report.
 	gpu *hwinfo.Prober
+	// runtime and health are optional too: nil leaves their fields out.
+	runtime *runtimepin.Prober
+	health  *healthstate.Tracker
 
 	// metrics is optional — when nil the monitor still writes to Redis but
 	// does not update OllamaUp / HeartbeatLastEmit. Production constructs
@@ -146,7 +151,17 @@ func (m *Monitor) Start(ctx context.Context) {
 const (
 	hbFieldWorkerVersion = "workerVersion" // release version or dev+<revision>
 	hbFieldGPU           = "gpu"           // JSON-encoded hwinfo.GPUReport
+	hbFieldRuntime       = "runtime"       // JSON-encoded runtimepin.Report
+	hbFieldServiceSince  = "serviceSince"  // Unix seconds: start of the service period, kept across restarts
+	hbFieldRestarts      = "restarts"      // process restarts within the service period
 )
+
+// SetRuntime makes the heartbeat carry the engine version and model digests.
+func (m *Monitor) SetRuntime(p *runtimepin.Prober) { m.runtime = p }
+
+// SetHealth makes the heartbeat carry the service period and restart count,
+// and keeps the persisted record fresh on every emit.
+func (m *Monitor) SetHealth(t *healthstate.Tracker) { m.health = t }
 
 // SetGPUProber makes the heartbeat carry the GPU report and a non-zero gpuUtil.
 func (m *Monitor) SetGPUProber(p *hwinfo.Prober) { m.gpu = p }
@@ -200,7 +215,25 @@ func (m *Monitor) emit(ctx context.Context) error {
 	ttl := KeyTTL(m.cfg.Interval)
 	key := pkgtypes.HeartbeatRedisKey(m.workerAddr)
 
+	fields := map[string]interface{}{}
+	if m.runtime != nil {
+		if rtJSON, err := json.Marshal(m.runtime.Report(ctx)); err == nil {
+			fields[hbFieldRuntime] = string(rtJSON)
+		}
+	}
+	if m.health != nil {
+		if err := m.health.Touch(time.Now()); err != nil {
+			m.logger.Warn("health state not saved", "error", err)
+		}
+		st := m.health.Snapshot()
+		fields[hbFieldServiceSince] = st.ServiceSince
+		fields[hbFieldRestarts] = st.Restarts
+	}
+
 	pipe := m.redisClient.TxPipeline()
+	if len(fields) > 0 {
+		pipe.HSet(ctx, key, fields)
+	}
 	pipe.HSet(ctx, key, map[string]interface{}{
 		pkgtypes.HBFieldLastHeartbeat:   time.Now().Unix(),
 		pkgtypes.HBFieldActiveJobs:      activeJobs,

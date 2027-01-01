@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,6 +45,8 @@ var allEnvKeys = []string{
 	"SORTITION_SESSION_RETRY_LIMIT",
 	"SORTITION_ADOPT_TIMEOUT_BLOCKS", "SORTITION_DECLINE_WHEN_FULL", "WORKER_PRICES",
 	"ABANDON_FAILED_JOBS",
+	"OLLAMA_PIN_VERSION", "OLLAMA_PIN_MODELS", "OLLAMA_PIN_ENFORCE",
+	"HEALTH_STATE_DIR", "HEALTH_RESTART_GRACE",
 }
 
 // clearEnv ensures all config-related env vars are unset before each test.
@@ -1225,4 +1228,55 @@ func TestConfig_AbandonFailedJobs_OnByDefault(t *testing.T) {
 
 	cfg = loadValidConfig(t, map[string]string{"ABANDON_FAILED_JOBS": "false"})
 	require.False(t, cfg.AbandonFailedJobs)
+}
+
+func TestLoad_RuntimePinsAndHealthState_defaults(t *testing.T) {
+	validEnv(t)
+	t.Setenv("WORKER_KEYSTORE_PATH", "/tmp/keystore.json")
+	t.Setenv("WORKER_KEYSTORE_PASSWORD", "secret")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.True(t, cfg.RuntimePins.Empty(), "nothing is pinned unless asked")
+	assert.False(t, cfg.RuntimePinEnforce)
+	assert.Equal(t, "data/health-state", cfg.HealthStateDir)
+	assert.Equal(t, 10*time.Minute, cfg.HealthRestartGrace)
+}
+
+func TestLoad_RuntimePins_parsed(t *testing.T) {
+	validEnv(t)
+	t.Setenv("WORKER_KEYSTORE_PATH", "/tmp/keystore.json")
+	t.Setenv("WORKER_KEYSTORE_PASSWORD", "secret")
+	digest := strings.Repeat("ab", 32)
+	t.Setenv("OLLAMA_PIN_VERSION", "0.40.25")
+	t.Setenv("OLLAMA_PIN_MODELS", "llama3:8b=sha256:"+digest)
+	t.Setenv("OLLAMA_PIN_ENFORCE", "true")
+	t.Setenv("HEALTH_RESTART_GRACE", "3m")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.Equal(t, "0.40.25", cfg.RuntimePins.EngineVersion)
+	assert.Equal(t, map[string]string{"llama3:8b": digest}, cfg.RuntimePins.Models)
+	assert.True(t, cfg.RuntimePinEnforce)
+	assert.Equal(t, 3*time.Minute, cfg.HealthRestartGrace)
+}
+
+func TestLoad_RuntimePins_rejected(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"a digest that is not sha256":  {"OLLAMA_PIN_MODELS": "llama3:8b=abc"},
+		"enforce with nothing pinned":  {"OLLAMA_PIN_ENFORCE": "true"},
+		"a grace period that is zero":  {"HEALTH_RESTART_GRACE": "0s"},
+		"an enforce flag that is junk": {"OLLAMA_PIN_ENFORCE": "maybe", "OLLAMA_PIN_VERSION": "0.40.25"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			validEnv(t)
+			t.Setenv("WORKER_KEYSTORE_PATH", "/tmp/keystore.json")
+			t.Setenv("WORKER_KEYSTORE_PASSWORD", "secret")
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			_, err := Load()
+			require.Error(t, err)
+		})
+	}
 }
