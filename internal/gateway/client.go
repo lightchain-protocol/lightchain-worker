@@ -21,6 +21,7 @@ import (
 
 	"github.com/lightchain/worker/internal/hwinfo"
 	"github.com/lightchain/worker/internal/pipeline"
+	"github.com/lightchain/worker/internal/runtimepin"
 )
 
 // Client communicates with the worker-gateway HTTP API.
@@ -286,6 +287,14 @@ type HeartbeatPayload struct {
 	GPUUtil       float64           `json:"gpuUtil"` // busiest device, fraction 0 to 1
 	GPUMemTotalMb int64             `json:"gpuMemTotalMb"`
 	GPUMemUsedMb  int64             `json:"gpuMemUsedMb"`
+	// Runtime is the engine version and model digests the worker runs, and how
+	// they compare with its release pins. ServiceSince (Unix seconds) and
+	// Restarts describe the service period, which outlives the process, unlike
+	// uptimeSeconds. A gateway that does not know these fields ignores them.
+	// With serviceSince present, an absent restarts means none.
+	Runtime      *runtimepin.Report `json:"runtime,omitempty"`
+	ServiceSince int64              `json:"serviceSince,omitempty"`
+	Restarts     int                `json:"restarts,omitempty"`
 }
 
 // --- HTTP helpers ---

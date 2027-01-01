@@ -17,6 +17,8 @@ import (
 
 	"github.com/lightchain/worker/internal/metrics"
 	"github.com/lightchain/worker/internal/ollama"
+
+	"github.com/lightchain/worker/internal/runtimepin"
 )
 
 // Config holds all worker sidecar configuration parsed from environment variables.
@@ -325,14 +327,26 @@ type Config struct {
 	ReleaseDisputeWindowCacheTTL time.Duration
 
 	// Sortition mode (Phase 3 — worker self-claims sessions, no dispatcher).
-	SortitionEnabled       bool
+	SortitionEnabled bool
 	// AbandonFailedJobs makes the worker call JobRegistry.abandonJob for a job
 	// it failed, refunding the consumer and freeing its in-flight slot at once
 	// instead of after deadline + resolutionTimeout. On by default now that the
 	// abandonJob upgrade is live; ABANDON_FAILED_JOBS=false turns it off on a
 	// registry without it.
-	AbandonFailedJobs bool
-	SessionManagerAddress  common.Address
+	AbandonFailedJobs     bool
+	SessionManagerAddress common.Address
+	// RuntimePins are the engine version and model digests this build was
+	// released with (OLLAMA_PIN_VERSION, OLLAMA_PIN_MODELS); empty pins nothing.
+	RuntimePins runtimepin.Pins
+	// RuntimePinEnforce stops the worker at start when the running engine or
+	// weights differ from RuntimePins (OLLAMA_PIN_ENFORCE). Off, a difference is
+	// logged and reported in the heartbeat. The official image turns it on.
+	RuntimePinEnforce bool
+	// HealthStateDir holds the service record that outlives the process
+	// (HEALTH_STATE_DIR); HealthRestartGrace is the longest absence a restart
+	// may take and still continue the same service period (HEALTH_RESTART_GRACE).
+	HealthStateDir         string
+	HealthRestartGrace     time.Duration
 	SortitionStateDir      string
 	SortitionChunkSize     uint64
 	SortitionPollInterval  time.Duration
@@ -598,6 +612,20 @@ func Load() (*Config, error) {
 		cfg.SessionManagerAddress = common.HexToAddress(smStr)
 	}
 	cfg.SortitionStateDir = envOrDefault("SORTITION_STATE_DIR", "data/sortition-state")
+	pins, pinErr := runtimepin.ParsePins(os.Getenv("OLLAMA_PIN_VERSION"), os.Getenv("OLLAMA_PIN_MODELS"))
+	if pinErr != nil {
+		errs = append(errs, fmt.Sprintf("OLLAMA_PIN_MODELS: %v", pinErr))
+	}
+	cfg.RuntimePins = pins
+	cfg.RuntimePinEnforce = parseBool("OLLAMA_PIN_ENFORCE", false, &errs)
+	if cfg.RuntimePinEnforce && pins.Empty() && pinErr == nil {
+		errs = append(errs, "OLLAMA_PIN_ENFORCE is on but nothing is pinned: set OLLAMA_PIN_VERSION or OLLAMA_PIN_MODELS")
+	}
+	cfg.HealthStateDir = envOrDefault("HEALTH_STATE_DIR", "data/health-state")
+	cfg.HealthRestartGrace = parseDuration("HEALTH_RESTART_GRACE", "10m", &errs)
+	if cfg.HealthRestartGrace <= 0 {
+		errs = append(errs, "HEALTH_RESTART_GRACE must be positive")
+	}
 	cfg.SortitionChunkSize = parseUint64("SORTITION_CHUNK_SIZE", 5000, &errs)
 	// Below the 2 s block time, so a session request or job is seen within
 	// about a second of its block instead of up to two blocks later.

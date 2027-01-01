@@ -31,6 +31,7 @@ import (
 	"github.com/lightchain/worker/internal/chain"
 	"github.com/lightchain/worker/internal/config"
 	gw "github.com/lightchain/worker/internal/gateway"
+	"github.com/lightchain/worker/internal/healthstate"
 	"github.com/lightchain/worker/internal/heartbeat"
 	"github.com/lightchain/worker/internal/hwinfo"
 	"github.com/lightchain/worker/internal/keystore"
@@ -39,6 +40,7 @@ import (
 	"github.com/lightchain/worker/internal/pipeline"
 	"github.com/lightchain/worker/internal/registration"
 	"github.com/lightchain/worker/internal/release"
+	"github.com/lightchain/worker/internal/runtimepin"
 	"github.com/lightchain/worker/internal/search"
 	"github.com/lightchain/worker/internal/sortition"
 	"github.com/lightchain/worker/internal/voice"
@@ -109,6 +111,10 @@ type Service struct {
 	advertisedCaps   []string
 	// gpuProber reads the GPU report both heartbeats carry.
 	gpuProber *hwinfo.Prober
+	// runtimeProber reads the engine version and model digests both heartbeats
+	// carry; health is the service record that outlives the process.
+	runtimeProber *runtimepin.Prober
+	health        *healthstate.Tracker
 
 	// Release subsystem. Store is always non-nil (the Tracker writes to it
 	// from the pipeline regardless of cfg.ReleaseEnabled). Scheduler and
@@ -305,6 +311,17 @@ func New(cfg *config.Config) (*Service, error) {
 	if err := ollamaClient.VerifyModels(context.Background(), cfg.SupportedModels); err != nil {
 		logger.Warn("ollama model verification failed (non-fatal)", "error", err)
 	}
+	if err := checkRuntimePins(context.Background(), cfg, logger); err != nil {
+		chainClient.Close()
+		return nil, err
+	}
+	runtimeProber := runtimepin.NewProber(cfg.OllamaURL, cfg.RuntimePins, cfg.SupportedModels, time.Minute)
+	health, healthErr := healthstate.Open(cfg.HealthStateDir, cfg.HealthRestartGrace, time.Now())
+	if healthErr != nil {
+		logger.Warn("health state not kept across restarts (non-fatal)", "error", healthErr)
+	}
+	hs := health.Snapshot()
+	logger.Info("service period", "since", time.Unix(hs.ServiceSince, 0).UTC().Format(time.RFC3339), "restarts", hs.Restarts)
 	if cfg.OllamaReasoningNumPredict > 0 {
 		thinking, err := ollamaClient.ThinkingModels(context.Background(), cfg.SupportedModels)
 		if err != nil {
@@ -690,6 +707,8 @@ func New(cfg *config.Config) (*Service, error) {
 			advertisedModels:  modelHexStrings,
 			advertisedCaps:    capabilities,
 			gpuProber:         hwinfo.NewProber(cfg.OllamaURL, time.Minute),
+			runtimeProber:     runtimeProber,
+			health:            health,
 			releaseStore:      releaseStore,
 			releaseTracker:    releaseTracker,
 			releaseScheduler:  releaseScheduler,
@@ -732,6 +751,8 @@ func New(cfg *config.Config) (*Service, error) {
 	if redisClient != nil {
 		monitor = heartbeat.NewMonitor(redisClient, monitorCfg, addrHex, modelHexStrings, capabilities, jobCounter, cfg.MaxConcurrentJobs, logger, metricsCollector)
 		monitor.SetGPUProber(gpuProber)
+		monitor.SetRuntime(runtimeProber)
+		monitor.SetHealth(health)
 
 		// Gate startup on a real heartbeat write
 		startCtx, startCancel := context.WithTimeout(context.Background(), startupHeartbeatTimeout)
@@ -889,6 +910,8 @@ func New(cfg *config.Config) (*Service, error) {
 		advertisedModels:  modelHexStrings,
 		advertisedCaps:    capabilities,
 		gpuProber:         gpuProber,
+		runtimeProber:     runtimeProber,
+		health:            health,
 	}, nil
 }
 
@@ -1106,6 +1129,17 @@ func (s *Service) gatewayHeartbeatPayload(ctx context.Context, ollamaStatus stri
 		OllamaStatus:    ollamaStatus,
 		Uptime:          int64(uptime.Seconds()),
 		WorkerVersion:   hwinfo.WorkerVersion(),
+	}
+	if s.runtimeProber != nil {
+		rt := s.runtimeProber.Report(ctx)
+		p.Runtime = &rt
+	}
+	if s.health != nil {
+		if err := s.health.Touch(time.Now()); err != nil {
+			s.logger.Warn("health state not saved", "error", err)
+		}
+		st := s.health.Snapshot()
+		p.ServiceSince, p.Restarts = st.ServiceSince, st.Restarts
 	}
 	if s.gpuProber != nil {
 		gpu := s.gpuProber.Report(ctx)
@@ -1525,4 +1559,38 @@ func Main() int {
 		return 1
 	}
 	return 0
+}
+
+// checkRuntimePins compares the running engine and weights with the release
+// pins. Nothing pinned: nothing to do. A difference (or an engine that cannot
+// be read) is fatal only under OLLAMA_PIN_ENFORCE; otherwise it is logged and
+// the heartbeat reports it.
+func checkRuntimePins(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
+	if cfg.RuntimePins.Empty() {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	rt, err := runtimepin.Probe(probeCtx, &http.Client{Timeout: 5 * time.Second}, cfg.OllamaURL)
+	if err != nil {
+		if cfg.RuntimePinEnforce {
+			return fmt.Errorf("runtime pins cannot be checked (OLLAMA_PIN_ENFORCE is on): %w", err)
+		}
+		logger.Warn("runtime pins not checked: engine unreadable", "error", err)
+		return nil
+	}
+	mismatches := runtimepin.Check(cfg.RuntimePins, rt)
+	if len(mismatches) == 0 {
+		logger.Info("runtime matches its pins", "engineVersion", rt.EngineVersion, "pinnedModels", len(cfg.RuntimePins.Models))
+		return nil
+	}
+	list := make([]string, len(mismatches))
+	for i, m := range mismatches {
+		list[i] = m.String()
+	}
+	if cfg.RuntimePinEnforce {
+		return fmt.Errorf("runtime differs from its pins (OLLAMA_PIN_ENFORCE is on): %s", strings.Join(list, "; "))
+	}
+	logger.Warn("runtime differs from its pins", "mismatches", list)
+	return nil
 }

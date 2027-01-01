@@ -1,0 +1,71 @@
+# The official worker image, pre-release: a pinned engine, pinned weights, and a
+# worker that checks both before it serves.
+#
+#   cp worker.env.example worker.env     # fill in the chain, keys and endpoints
+#   docker compose --env-file pins.env up -d
+#
+# pins.env is read twice: by compose (the engine image and the models to pull)
+# and by the worker (what it must find running).
+name: lightchain-worker
+
+services:
+  ollama:
+    image: ${OLLAMA_IMAGE:?set in pins.env}
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    # GPU hosts: uncomment. Without it the engine runs on CPU.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # Pulls the pinned models once, then exits. The worker verifies their digests
+  # itself, so a registry that served other weights stops the worker, not this.
+  models:
+    image: ${OLLAMA_IMAGE:?set in pins.env}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for pair in ${OLLAMA_PULL_MODELS:?set in pins.env}; do
+          src="$${pair%%=*}"; name="$${pair#*=}"
+          ollama pull "$$src"
+          [ "$$src" = "$$name" ] || ollama cp "$$src" "$$name"
+        done
+    restart: "no"
+
+  worker:
+    image: ghcr.io/lightchain-protocol/worker:${WORKER_TAG:-v0.0.6-agents.2}
+    restart: unless-stopped
+    depends_on:
+      models:
+        condition: service_completed_successfully
+    env_file:
+      - worker.env
+      - pins.env
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      # Both outlive the container: the service period and restart count the
+      # heartbeat reports, and the sortition cursor.
+      HEALTH_STATE_DIR: /data/health-state
+      SORTITION_STATE_DIR: /data/sortition-state
+    volumes:
+      - worker-data:/data
+
+volumes:
+  ollama:
+  worker-data:
